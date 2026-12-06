@@ -1,5 +1,5 @@
 name: Premier Energy Moldova
-version: '0.0.3'
+version: '0.0.4'
 image: ghcr.io/romeorg/premier-energy-md
 url: https://github.com/RomeoRG/premier-energy-md
 slug: premier_energy_md
