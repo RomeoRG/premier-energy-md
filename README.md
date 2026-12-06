@@ -23,3 +23,7 @@ Twelve additional MQTT sensors (47 entities total). Set `invoice_history_months`
 
 ## Local CSV export
 Open the app Web UI through Home Assistant Ingress (admin panel). No host port is published; only the Supervisor gateway IP is accepted. The three CSV downloads are generated from the latest in-memory valid snapshot, restored from persistent cache on restart. Choose European (default: semicolon separator, decimal comma) or International (comma separator, decimal dot). Both use UTF-8 BOM. Excel regional settings may still require Data > From Text/CSV with explicit locale and date/text column types. No extra portal requests, no separate CSV files stored, no invoice references exported. Monthly summary groups invoices by issue month, consumption by billing month, excludes advance invoices from energy totals, and leaves unavailable or ambiguous values blank. The page shows invoice history status and freshness; reload to see updates. No Energy Dashboard backfill yet. Ingress runtime validation pending.
+
+### Local billing dashboard
+
+Open Web UI provides Overview, Consumption, Billing, Export and Diagnostics tabs. Charts show billed data, not real-time readings. Reload view refreshes the displayed snapshot without contacting the provider. CSV downloads retain both regional formats. No external scripts or libraries are used. Runtime Ingress validation pending.
