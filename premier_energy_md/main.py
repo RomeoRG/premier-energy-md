@@ -12,7 +12,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
 import paho.mqtt.client as mqtt
 
 BASE = 'https://oficiulonline.premierenergy.md'
-VERSION = '0.0.4'
+VERSION = '0.0.5'
 MIN_ATTEMPT_INTERVAL = 60
 
 
@@ -90,6 +90,8 @@ DIAGNOSTICS = {
     'application_version': ('Application version', None, None),
 }
 
+
+DIAGNOSTIC_ICONS = {'connection_status': 'mdi:connection', 'last_sync_duration': 'mdi:timer-outline', 'last_sync_attempt': 'mdi:clock-outline', 'last_error': 'mdi:alert-circle-outline', 'successful_sync_count': 'mdi:check-circle-outline', 'failed_sync_count': 'mdi:alert-octagon-outline', 'next_scheduled_sync': 'mdi:calendar-clock', 'application_version': 'mdi:information-outline'}
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
@@ -189,7 +191,7 @@ def main():
         'connection_status': 'Starting',
         'last_sync_duration': None,
         'last_sync_attempt': None,
-        'last_error': 'None',
+        'last_error': 'No errors',
         'successful_sync_count': 0,
         'failed_sync_count': 0,
         'next_scheduled_sync': utc_now(),
@@ -285,6 +287,7 @@ def main():
             cfg = {'name': name, 'unique_id': ident + '_' + key, 'device': device,
                    'state_topic': diag_topic, 'availability_topic': app_avail,
                    'entity_category': 'diagnostic',
+                   'icon': DIAGNOSTIC_ICONS[key],
                    'value_template': '{{ value_json.' + key + ' | default(none) }}'}
             if unit:
                 cfg['unit_of_measurement'] = unit
@@ -346,7 +349,7 @@ def main():
                     data = fresh
                     save_cache(cache_path, data)
                     diag['connection_status'] = 'Connected'
-                    diag['last_error'] = 'None'
+                    diag['last_error'] = 'No errors'
                     diag['successful_sync_count'] += 1
                     log('Synchronization successful.')
                 diag['last_sync_duration'] = round(time.monotonic() - last_attempt, 2)
