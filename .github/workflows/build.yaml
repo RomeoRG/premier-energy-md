@@ -1,0 +1,29 @@
+name: Build and publish
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build --platform linux/amd64 -t ghcr.io/romeorg/premier-energy-md:0.0.3 premier_energy_md
+
+      - name: Browser smoke test
+        run: |
+          docker run --rm --network none --memory=768m --cpus=1 --entrypoint python ghcr.io/romeorg/premier-energy-md:0.0.3 -c "from playwright.sync_api import sync_playwright; import main; p=sync_playwright().start(); b=p.chromium.launch(headless=True); print(b.version); b.close(); p.stop()"
+
+      - name: Publish image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push ghcr.io/romeorg/premier-energy-md:0.0.3
