@@ -6,5 +6,5 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 RUN python -m playwright install --with-deps --only-shell chromium \
     && rm -rf /var/lib/apt/lists/* /root/.cache/pip
-COPY main.py .
+COPY main.py web_ui.py ./
 CMD ["python", "-u", "/app/main.py"]

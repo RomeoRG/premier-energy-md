@@ -11,6 +11,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
 import paho.mqtt.client as mqtt
+from web_ui import start_web
 
 BASE = 'https://oficiulonline.premierenergy.md'
 VERSION = '0.1.0'
@@ -511,7 +512,13 @@ def main():
     c.connect_async(o['mqtt_host'], o['mqtt_port'], 60)
     c.loop_start()
     log(f'Premier Energy Moldova {VERSION} started.')
+    web = None
     try:
+        try:
+            web = start_web(lambda: data, VERSION)
+            log('Ingress web interface listening on port 8099.')
+        except OSError:
+            log('Warning: Ingress web interface could not start; MQTT remains active.')
         while not stop.is_set():
             wake.clear()
             if not connected.is_set():
@@ -568,6 +575,9 @@ def main():
                 setup_needed.set()
                 stop.wait(5)
     finally:
+        if web is not None:
+            web.shutdown()
+            web.server_close()
         if connected.is_set():
             try:
                 pub(app_avail, 'offline')

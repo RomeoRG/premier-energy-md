@@ -1,6 +1,7 @@
 # Changelog
 
 ## 0.1.0
+- Add read-only Ingress Web UI and three CSV downloads from the latest valid snapshot.
 - Add eleven derived billing statistics while preserving all 24 existing MQTT identifiers.
 - Calculate changes against the previous available billed period, extrema over up to 12 periods, and latest billing-year totals with coverage count.
 - Calculate daily billed consumption using elapsed days between invoice readings only when invoice consumption and period match; otherwise unknown.
