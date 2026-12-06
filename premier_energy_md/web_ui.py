@@ -31,7 +31,7 @@ def export_csv(name, data, fmt='eu'):
 
     def format_cell(value):
         if isinstance(value, (float, Decimal)):
-            text = format(value, 'f')
+            text = format(Decimal(str(value)), 'f')
             return text.replace('.', ',') if fmt == 'eu' else text
         return safe_cell(value)
 
@@ -70,19 +70,61 @@ def export_csv(name, data, fmt='eu'):
     return out.getvalue().encode('utf-8-sig')
 
 
-def page_html(data, version, fmt='eu'):
+def page_html(data, version, fmt='eu', diagnostics=None, tab='overview'):
     esc = lambda value: html.escape(str(value), quote=True)
-    if data is None:
-        content = '<p>No synchronized data yet. Reload after the first successful synchronization.</p>'
+    d = data or {}
+    diag = diagnostics or {}
+    tabs = [('overview','Overview'),('consumption','Consumption'),('billing','Billing'),('export','Export'),('diagnostics','Diagnostics')]
+    def val(key, unit='', source=None):
+        v = (d if source is None else source).get(key)
+        if v is None: return '—'
+        if isinstance(v, (int,float)) and not isinstance(v,bool):
+            v = f'{v:,.2f}'.rstrip('0').rstrip('.')
+        return esc(v) + (' '+esc(unit) if unit else '')
+    def card(label,key,unit=''):
+        return f'<article><small>{esc(label)}</small><strong>{val(key,unit)}</strong></article>'
+    def chart(title, points, unit):
+        if not points: return f'<section><h2>{esc(title)}</h2><p>No data available.</p></section>'
+        top = max([abs(v) for _,v in points]+[1])
+        bars = ''.join(f'<div class="barrow"><span>{esc(m)}</span><div class="track"><div class="bar" style="width:{abs(v)/top*100:.2f}%"></div></div><b>{esc(f"{v:,.2f}".rstrip("0").rstrip("."))} {esc(unit)}</b></div>' for m,v in points)
+        return f'<section><h2>{esc(title)}</h2>{bars}</section>'
+    def table(headers, rows):
+        return '<div class="scroll"><table><thead><tr>'+''.join(f'<th>{esc(x)}</th>' for x in headers)+'</tr></thead><tbody>'+''.join('<tr>'+''.join(f'<td>{esc(x if x is not None else "—")}</td>' for x in row)+'</tr>' for row in rows)+'</tbody></table></div>'
+    consumption = []
+    for r in d.get('history',[]):
+        try: consumption.append((datetime.strptime(r['period'],'%m.%Y').strftime('%Y-%m'),float(r['kwh'])))
+        except (ValueError,TypeError,KeyError): continue
+    consumption.sort()
+    bills = d.get('bill_history',[])
+    costs = defaultdict(Decimal)
+    for r in bills:
+        if r['type'].casefold() == 'factura pt. energie el.': costs[r['date'][:7]] += Decimal(str(r['amount']))
+    cost_points = [(m,float(v)) for m,v in sorted(costs.items())]
+    nav = ''.join(f'<a href="./?tab={key}&amp;format={fmt}" aria-current="{"page" if key==tab else "false"}">{label}</a>' for key,label in tabs)
+    if tab == 'diagnostics':
+        labels = [('connection_status','Connection status'),('last_error','Last error'),('last_sync_attempt','Last attempt (UTC)'),('last_sync_duration','Duration (s)'),('successful_sync_count','Successful syncs'),('failed_sync_count','Failed syncs'),('next_scheduled_sync','Next sync (UTC)'),('application_version','Version')]
+        content = '<section><h2>Diagnostics</h2>'+table(['Parameter','Value'],[(label,diag.get(key)) for key,label in labels])+'</section>'
+    elif not d:
+        content = '<section><h2>No synchronized data yet</h2><p>Reload after the first successful synchronization.</p></section>'
+    elif tab == 'consumption':
+        content = '<div class="grid">'+''.join(card(*x) for x in [('Latest billed consumption','consumption','kWh'),('Average per billed period','average_consumption','kWh'),('Daily billed average','average_daily_billed_consumption','kWh/day'),('Billing year total','billing_year_consumption','kWh'),('Maximum period','maximum_billed_consumption','kWh'),('Minimum period','minimum_billed_consumption','kWh'),('Official meter index','meter_index','kWh'),('Change from previous period','consumption_change_percentage','%')])+'</div>'+chart('Monthly billed consumption',consumption,'kWh')+'<section><h2>Meter readings</h2>'+table(['Period','Previous index','Index','kWh','Reading type'],[(r.get('period'),r.get('previous_index'),r.get('index'),r.get('kwh'),r.get('reading_type')) for r in d.get('history',[])])+'</section>'
+    elif tab == 'billing':
+        content = '<div class="grid">'+''.join(card(*x) for x in [('Total energy invoiced','total_billed_amount','MDL'),('Billing year total','annual_billed_amount','MDL'),('Average energy invoice','average_invoice_amount','MDL'),('Weighted calculated cost','weighted_average_energy_cost','MDL/kWh'),('Paid invoices','paid_invoices_count'),('Unpaid invoices','unpaid_invoices_count')])+'</div>'+chart('Energy invoices by issue month',cost_points,'MDL')+'<section><h2>Invoice history</h2>'+table(['Issue date','Type','Amount (MDL)','kWh','Status'],[(r.get('date'),r.get('type'),r.get('amount'),r.get('kwh'),r.get('status')) for r in bills])+'<p class="note">Advance invoices are listed but excluded from energy cost statistics. Invoice status is not payment transaction history.</p></section>'
+    elif tab == 'export':
+        formats = ' '.join(f'<a class="button" href="./?tab=export&amp;format={key}" aria-current="{"page" if key==fmt else "false"}">{label}</a>' for key,label in [('eu','European – Excel (RO/RU)'),('std','International – CSV')])
+        links = ''.join(f'<a class="button" href="./{name}?format={fmt}">Download {name}</a>' for name in EXPORTS)
+        content = f'<section><h2>Export CSV</h2><div class="links">{formats}</div><p>Selected format: {"European" if fmt=="eu" else "International"}</p><div class="links">{links}</div><p class="note">Exports use the last valid snapshot. Monthly summary groups consumption by billing month and invoices by issue month; blank cells mean missing or ambiguous data.</p></section>'
     else:
-        links = ''.join(f'<a class="button" href="./{name}?format={fmt}">{name}</a>' for name in EXPORTS)
-        formats = ' · '.join(f'<a class="button" href="./?format={key}" aria-current="{'true' if key == fmt else 'false'}">{label}</a>' for key, label in [('eu', 'European – Excel (RO/RU)'), ('std', 'International – CSV')])
-        content = f'''<div class="grid"><section><small>Latest billed consumption</small><h2>{esc(data.get('consumption', '—'))} kWh</h2></section><section><small>Outstanding balance</small><h2>{esc(data.get('balance', '—'))} MDL</h2></section><section><small>Invoices available</small><h2>{esc(data.get('available_invoices_count', '—'))}</h2></section></div>
-        <section><h2>Export CSV</h2><div class="links">{formats}</div><p>Selected format: {"European (semicolon, decimal comma)" if fmt == "eu" else "International (comma, decimal dot)"}</p><p>Last successful sync (UTC): {esc(data.get('last_sync', 'Unknown'))}</p><p>Invoice history: {esc(data.get('bill_history_status', 'Not yet available'))} · {esc(data.get('bill_history_months', '—'))} months · last invoice refresh (UTC): {esc(data.get('bill_history_last_sync', 'Unknown'))}</p><div class="links">{links}</div><p class="note">Downloads use the last valid snapshot, which may be stale. Monthly summary groups invoices by issue month and consumption by billing month; blank cells mean missing or ambiguous data. Advance invoices are included in the invoice export, but excluded from monthly energy totals. No payment transaction history is provided.</p></section>'''
-    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Premier Energy Moldova</title><style>body{{font:16px system-ui,sans-serif;margin:0;background:#f1f5f9;color:#18334c}}main{{max-width:1000px;margin:auto;padding:24px}}header{{display:flex;justify-content:space-between;align-items:center;gap:12px}}h1{{font-size:26px}}h2{{font-size:22px;margin:8px 0}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}}section{{background:white;border:1px solid #d8e1e8;border-radius:12px;padding:20px;margin:12px 0}}.links{{display:flex;flex-wrap:wrap;gap:10px}}.button{{background:#214b70;color:white;border-radius:8px;padding:12px;text-decoration:none}}.button[aria-current="true"]{{outline:3px solid #32b985;outline-offset:2px}}.note,small{{color:#52687b}}@media(prefers-color-scheme:dark){{body{{background:#141b24;color:#e2e8f0}}section{{background:#202a36;border-color:#394655}}.note,small{{color:#b7c5d4}}}}</style></head><body><main><header><h1>Premier Energy Moldova</h1><span>v{esc(version)}</span></header><p>Unofficial · Read-only · Local exports</p>{content}</main></body></html>'''.encode('utf-8')
+        content = '<div class="grid">'+''.join(card(*x) for x in [('Outstanding balance','balance','MDL'),('Last invoice','last_bill','MDL'),('Payment due date','due_date'),('Latest billed consumption','consumption','kWh'),('Advance','advance','MDL'),('Change from previous period','consumption_change_percentage','%')])+'</div>'+chart('Monthly billed consumption',consumption,'kWh')+chart('Energy invoices by issue month',cost_points,'MDL')
+    status = esc(diag.get('connection_status','Unknown'))
+    warning = '<p class="warning">Showing last valid data; current synchronization is not confirmed.</p>' if status != 'Connected' else ''
+    meta = f'<p class="note">Last successful data sync (UTC): {val("last_sync")} · Invoice history: {val("bill_history_status")} · {val("bill_history_months","months")} · Invoice refresh (UTC): {val("bill_history_last_sync")}</p>'
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Premier Energy Moldova</title><style>
+:root{{color-scheme:light dark;--bg:#eff3f7;--panel:#fff;--ink:#193851;--muted:#52677a;--border:#d7e0e9;--track:#e1e8ef;--bar:#39779f}}*{{box-sizing:border-box}}body{{font:15px system-ui,sans-serif;margin:0;background:var(--bg);color:var(--ink)}}main{{max-width:1120px;margin:auto;padding:20px}}header{{display:flex;justify-content:space-between;align-items:center;gap:12px}}h1{{font-size:24px;margin:0}}h2{{font-size:19px;margin:0 0 16px}}nav,.links{{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}}nav a,.button{{color:var(--ink);background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px 14px;text-decoration:none}}a[aria-current="page"]{{border-color:#25866c;box-shadow:inset 0 -3px #25866c}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px}}article,section{{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px}}section{{margin-top:14px}}small,.note{{color:var(--muted)}}article strong{{display:block;font-size:24px;margin-top:8px;overflow-wrap:anywhere}}.barrow{{display:grid;grid-template-columns:70px minmax(30px,1fr) 110px;gap:10px;align-items:center;margin:8px 0}}.barrow b{{font-size:13px;text-align:right}}.track{{background:var(--track);height:14px;border-radius:4px;overflow:hidden}}.bar{{height:100%;background:var(--bar);border-radius:4px}}.scroll{{overflow-x:auto}}table{{width:100%;border-collapse:collapse;text-align:left}}th,td{{padding:10px;border-bottom:1px solid var(--border);white-space:nowrap}}.warning{{border-left:4px solid #e19536;padding:10px}}@media(prefers-color-scheme:dark){{:root{{--bg:#141b24;--panel:#202a36;--ink:#e2e8f0;--muted:#b7c5d4;--border:#394655;--track:#344354;--bar:#64a4cc}}}}@media(max-width:480px){{main{{padding:12px}}h1{{font-size:20px}}article strong{{font-size:20px}}.grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}.barrow{{grid-template-columns:64px minmax(20px,1fr) 95px;gap:6px}}}}
+</style></head><body><main><header><div><h1>Premier Energy Moldova</h1><small>Unofficial · Read-only · Billed data, not live measurements</small></div><span>v{esc(version)}</span></header><nav aria-label="Dashboard">{nav}</nav><p>Status: {status} · <a href="./?tab={tab}&amp;format={fmt}" style="color:inherit">Reload view</a></p>{warning}{meta}{content}</main></body></html>'''.encode('utf-8')
 
 
-def start_web(get_snapshot, version, *, bind='0.0.0.0', port=8099, allowed='172.30.32.2'):
+def start_web(get_snapshot, version, *, bind='0.0.0.0', port=8099, allowed='172.30.32.2', get_diagnostics=None):
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             self.request.settimeout(5)
@@ -115,7 +157,11 @@ def start_web(get_snapshot, version, *, bind='0.0.0.0', port=8099, allowed='172.
                 return
             data = get_snapshot()
             if path == '/':
-                self.respond(200, page_html(data, version, fmt), 'text/html; charset=utf-8')
+                tab = parse_qs(url.query).get('tab', ['overview'])[0]
+                if tab not in ('overview', 'consumption', 'billing', 'export', 'diagnostics'):
+                    self.respond(400, b'Unknown dashboard tab')
+                    return
+                self.respond(200, page_html(data, version, fmt, get_diagnostics() if get_diagnostics else None, tab), 'text/html; charset=utf-8')
             elif path.lstrip('/') in EXPORTS and path.count('/') == 1:
                 if data is None or (path != '/consumption.csv' and 'bill_history' not in data):
                     self.respond(503, b'No synchronized data available for this export')

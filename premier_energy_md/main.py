@@ -515,7 +515,7 @@ def main():
     web = None
     try:
         try:
-            web = start_web(lambda: data, VERSION)
+            web = start_web(lambda: data, VERSION, get_diagnostics=lambda: dict(diag))
             log('Ingress web interface listening on port 8099.')
         except OSError:
             log('Warning: Ingress web interface could not start; MQTT remains active.')
