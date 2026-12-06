@@ -5,7 +5,8 @@
 - Calculate changes against the previous available billed period, extrema over up to 12 periods, and latest billing-year totals with coverage count.
 - Calculate daily billed consumption using elapsed days between invoice readings only when invoice consumption and period match; otherwise unknown.
 - Recalculate statistics from existing cache; daily consumption needs a matching fresh invoice record.
-- No additional portal requests, no live energy or historical Energy Dashboard import.
+- Add twelve invoice statistics and structured invoice history, with configurable 12–60 month retention, bounded native pagination and cached fallback.
+- Exclude advance invoices from electricity cost statistics; no payment transaction history or historical Energy Dashboard import.
 - Runtime validation pending.
 
 ## 0.0.5
