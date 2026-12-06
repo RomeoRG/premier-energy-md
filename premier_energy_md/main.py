@@ -12,7 +12,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
 import paho.mqtt.client as mqtt
 
 BASE = 'https://oficiulonline.premierenergy.md'
-VERSION = '0.0.5'
+VERSION = '0.1.0'
 MIN_ATTEMPT_INTERVAL = 60
 
 
@@ -60,7 +60,8 @@ def read_data(o):
             row = s.select_one('.bills4last tbody tr')
             cells = [c.get_text(' ',strip=True) for c in row.find_all('td')]
             d.update(last_bill=number(cells[2]), bill_date=datetime.strptime(cells[0],'%d.%m.%Y').date().isoformat(), unpaid_bill=d['balance']>0)
-            if number(cells[3])>0: d['average_cost']=round(d['last_bill']/number(cells[3]), 2)
+            d['invoice_consumption'] = number(cells[3])
+            if d['invoice_consumption'] > 0: d['average_cost'] = round(d['last_bill']/d['invoice_consumption'], 2)
             # Open the normal invoice link; no write operations.
             page.locator('.bills4last tbody tr a').first.click(timeout=10000)
             page.locator('dl.datos-salida').wait_for(timeout=15000)
@@ -77,6 +78,62 @@ def read_data(o):
 
 SENSORS={
  'balance':('Outstanding balance','MDL','monetary'), 'advance':('Advance','MDL','monetary'), 'last_bill':('Last bill','MDL','monetary'), 'consumption':('Last billed consumption','kWh','energy'), 'previous_consumption':('Previous billed consumption','kWh','energy'), 'meter_index':('Official meter index','kWh','energy'), 'total_12_periods':('Consumption available up to 12 periods','kWh','energy'), 'average_consumption':('Average billed consumption','kWh','energy'), 'average_cost':('Calculated average cost','MDL/kWh',None), 'bill_date':('Bill issue date',None,'date'), 'due_date':('Payment due date',None,'date'), 'period':('Billing month',None,None), 'billing_period':('Billing period',None,None), 'last_sync':('Last successful sync',None,'timestamp')}
+
+
+
+# Statistics are derived only from the available billed periods, never live usage.
+STATISTICS = {
+    'consumption_change': ('Consumption change', 'kWh', 'energy'),
+    'consumption_change_percentage': ('Consumption change percentage', '%', None),
+    'average_daily_billed_consumption': ('Average daily billed consumption', 'kWh/day', None),
+    'maximum_billed_consumption': ('Maximum billed consumption', 'kWh', 'energy'),
+    'maximum_consumption_month': ('Maximum consumption month', None, None),
+    'minimum_billed_consumption': ('Minimum billed consumption', 'kWh', 'energy'),
+    'minimum_consumption_month': ('Minimum consumption month', None, None),
+    'available_billing_periods': ('Available billing periods', None, None),
+    'billing_year_consumption': ('Latest billing year consumption', 'kWh', 'energy'),
+    'billing_year': ('Latest billing year', None, None),
+    'billing_year_periods': ('Available periods in billing year', None, None),
+}
+
+
+def add_statistics(data):
+    # Recalculate from cache as well as fresh snapshots; leave the raw history unchanged.
+    import re
+    result = dict(data)
+    result.update(dict.fromkeys(STATISTICS))
+    rows = sorted(data['history'], key=lambda r: datetime.strptime(r['period'], '%m.%Y'), reverse=True)
+    periods = [datetime.strptime(r['period'], '%m.%Y') for r in rows]
+    # Duplicate months are ambiguous: do not silently double-count them.
+    if len(set(periods)) != len(periods):
+        return result
+    recent = rows[:12]
+    result['available_billing_periods'] = len(recent)
+    high = max(recent, key=lambda r: r['kwh'])
+    low = min(recent, key=lambda r: r['kwh'])
+    result.update(maximum_billed_consumption=high['kwh'], maximum_consumption_month=high['period'],
+                  minimum_billed_consumption=low['kwh'], minimum_consumption_month=low['period'])
+    year = periods[0].year
+    year_rows = [r for r, date in zip(rows, periods) if date.year == year]
+    result.update(billing_year=str(year), billing_year_consumption=round(sum(r['kwh'] for r in year_rows), 2),
+                  billing_year_periods=len(year_rows))
+    if len(rows) > 1:
+        current, previous = rows[0]['kwh'], rows[1]['kwh']
+        result['consumption_change'] = round(current - previous, 2)
+        if previous > 0:
+            result['consumption_change_percentage'] = round((current - previous) / previous * 100, 2)
+    # Only match the invoice range when the invoice amount of energy and month agree.
+    try:
+        dates = re.fullmatch(r'\s*(\d{2}\.\d{2}\.\d{4})\s*[-–—]\s*(\d{2}\.\d{2}\.\d{4})\s*', data['billing_period'])
+        if dates:
+            start, end = (datetime.strptime(d, '%d.%m.%Y').date() for d in dates.groups())
+            days = (end - start).days
+            if (days > 0 and end.strftime('%m.%Y') == rows[0]['period']
+                    and data.get('invoice_consumption') == rows[0]['kwh']):
+                result['average_daily_billed_consumption'] = round(rows[0]['kwh'] / days, 2)
+    except (ValueError, TypeError):
+        pass
+    return result
 
 
 DIAGNOSTICS = {
@@ -135,7 +192,7 @@ def load_cache(path):
         data = json.loads(path.read_text(encoding='utf-8'))
         if valid_data(data):
             log('Last valid data restored from cache.')
-            return data
+            return add_statistics(data)
         log('Invalid cache ignored.')
     except FileNotFoundError:
         pass
@@ -261,7 +318,7 @@ def main():
     data_availability = [{'topic': app_avail}, {'topic': avail}]
 
     def discovery():
-        for key, (name, unit, klass) in SENSORS.items():
+        for key, (name, unit, klass) in {**SENSORS, **STATISTICS}.items():
             cfg = {'name': name, 'unique_id': ident + '_' + key, 'device': device,
                    'state_topic': base, 'availability': data_availability,
                    'availability_mode': 'all',
@@ -346,7 +403,7 @@ def main():
                     diag['failed_sync_count'] += 1
                     log('Synchronization failed: ' + diag['last_error'])
                 else:
-                    data = fresh
+                    data = add_statistics(fresh)
                     save_cache(cache_path, data)
                     diag['connection_status'] = 'Connected'
                     diag['last_error'] = 'No errors'

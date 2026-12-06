@@ -1,3 +1,3 @@
-# Premier Energy Moldova v0.0.5
+# Premier Energy Moldova v0.1.0
 
-Experimental unofficial read-only app for amd64. Pulls a prebuilt image from GHCR. Uses standard browser login and MQTT discovery, persistent last-valid billing data and eight diagnostic sensors. Version 0.0.4 was validated on HA OS for initial synchronization and diagnostic entities. Version 0.0.5 adds diagnostic display and documentation fixes; runtime validation is pending.
+Experimental unofficial read-only app for amd64. Prebuilt GHCR image, standard browser login, MQTT discovery, persistent billing cache and diagnostics. Adds eleven derived billing statistics without additional portal requests. Runtime validation pending for this version.

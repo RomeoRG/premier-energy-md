@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0
+- Add eleven derived billing statistics while preserving all 24 existing MQTT identifiers.
+- Calculate changes against the previous available billed period, extrema over up to 12 periods, and latest billing-year totals with coverage count.
+- Calculate daily billed consumption using elapsed days between invoice readings only when invoice consumption and period match; otherwise unknown.
+- Recalculate statistics from existing cache; daily consumption needs a matching fresh invoice record.
+- No additional portal requests, no live energy or historical Energy Dashboard import.
+- Runtime validation pending.
+
 ## 0.0.5
 - Display `No errors` instead of `None` for the Last error sensor.
 - Add dedicated icons to all eight diagnostic sensors.
