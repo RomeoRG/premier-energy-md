@@ -1,15 +1,23 @@
 import json
+import os
+import math
 import time
 import signal
 import threading
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from bs4 import BeautifulSoup
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
 import paho.mqtt.client as mqtt
 
 BASE = 'https://oficiulonline.premierenergy.md'
+VERSION = '0.0.4'
+MIN_ATTEMPT_INTERVAL = 60
+
+
+class PortalError(RuntimeError):
+    pass
 
 def number(s):
     return float(s.replace('Lei', '').replace(' ', '').replace(',', '.'))
@@ -22,13 +30,13 @@ def read_data(o):
             def get(path, authenticated=True):
                 r = page.goto(BASE + path, wait_until='domcontentloaded', timeout=30000)
                 if not r or r.status != 200:
-                    raise RuntimeError('Portal unavailable')
+                    raise PortalError('Portal unavailable')
                 if authenticated and not page.locator('a[href="/account/logout"]').count():
-                    raise RuntimeError('Authentication required')
+                    raise PortalError('Authentication required')
                 return BeautifulSoup(page.content(), 'html.parser')
             get('/account/login', False)
             if not page.locator('#User').is_visible() or not page.locator('#Password').is_visible() or page.locator('.g-recaptcha, iframe[src*="recaptcha/api2/anchor"]').count():
-                raise RuntimeError('Manual verification required')
+                raise PortalError('Manual verification required')
             page.locator('#User').fill(o['username'])
             page.locator('#Password').fill(o['password'])
             page.locator('button[name="b-entra"]').click(timeout=10000)
@@ -44,6 +52,8 @@ def read_data(o):
             rows = [r for r in rows if len(r)==6]
             history = [{'period':r[0],'previous_index':number(r[1]),'index':number(r[2]),'kwh':number(r[3]),'reading_type':r[5]} for r in rows]
             history.sort(key=lambda r: datetime.strptime(r['period'],'%m.%Y'), reverse=True)
+            if not history:
+                raise PortalError('No consumption records returned')
             d.update(consumption=history[0]['kwh'], meter_index=history[0]['index'], period=history[0]['period'], history=history, total_12_periods=sum(r['kwh'] for r in history[:12]), average_consumption=round(sum(r['kwh'] for r in history[:12])/len(history[:12]),2))
             if len(history)>1: d['previous_consumption']=history[1]['kwh']
             s = get('/office/bills')
@@ -59,6 +69,8 @@ def read_data(o):
             d['due_date']=datetime.strptime(details['Data scadenței'],'%d.%m.%Y').date().isoformat()
             d['billing_period']=details['Perioada de facturare']
             d['last_sync']=datetime.now(timezone.utc).isoformat()
+            if not valid_data(d):
+                raise PortalError('Incomplete or invalid portal data')
             return d
         finally:
             browser.close()
@@ -66,64 +78,300 @@ def read_data(o):
 SENSORS={
  'balance':('Outstanding balance','MDL','monetary'), 'advance':('Advance','MDL','monetary'), 'last_bill':('Last bill','MDL','monetary'), 'consumption':('Last billed consumption','kWh','energy'), 'previous_consumption':('Previous billed consumption','kWh','energy'), 'meter_index':('Official meter index','kWh','energy'), 'total_12_periods':('Consumption available up to 12 periods','kWh','energy'), 'average_consumption':('Average billed consumption','kWh','energy'), 'average_cost':('Calculated average cost','MDL/kWh',None), 'bill_date':('Bill issue date',None,'date'), 'due_date':('Payment due date',None,'date'), 'period':('Billing month',None,None), 'billing_period':('Billing period',None,None), 'last_sync':('Last successful sync',None,'timestamp')}
 
+
+DIAGNOSTICS = {
+    'connection_status': ('Connection status', None, None),
+    'last_sync_duration': ('Last sync duration', 's', 'duration'),
+    'last_sync_attempt': ('Last sync attempt', None, 'timestamp'),
+    'last_error': ('Last error', None, None),
+    'successful_sync_count': ('Successful sync count', None, None),
+    'failed_sync_count': ('Failed sync count', None, None),
+    'next_scheduled_sync': ('Next scheduled sync', None, 'timestamp'),
+    'application_version': ('Application version', None, None),
+}
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def log(message):
+    print(f'{utc_now()} {message}', flush=True)
+
+
+def valid_data(data):
+    if not isinstance(data, dict):
+        return False
+    required = ('balance', 'advance', 'last_bill', 'consumption', 'meter_index',
+                'total_12_periods', 'average_consumption', 'bill_date', 'due_date',
+                'period', 'billing_period', 'last_sync', 'unpaid_bill', 'history')
+    if any(k not in data for k in required):
+        return False
+    if not isinstance(data['history'], list) or not data['history']:
+        return False
+    try:
+        for key in ('balance', 'advance', 'last_bill', 'consumption', 'meter_index',
+                    'total_12_periods', 'average_consumption'):
+            if not math.isfinite(data[key]):
+                return False
+        for row in data['history']:
+            datetime.strptime(row['period'], '%m.%Y')
+            if not all(math.isfinite(row[k]) for k in ('previous_index', 'index', 'kwh')):
+                return False
+            if not isinstance(row['reading_type'], str):
+                return False
+        datetime.fromisoformat(data['last_sync'])
+        datetime.fromisoformat(data['bill_date'])
+        datetime.fromisoformat(data['due_date'])
+        return isinstance(data['unpaid_bill'], bool)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return False
+
+
+def load_cache(path):
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if valid_data(data):
+            log('Last valid data restored from cache.')
+            return data
+        log('Invalid cache ignored.')
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        log('Cache could not be read; ignored.')
+    return None
+
+
+def save_cache(path, data):
+    # Atomic replacement in the same persistent directory; no credentials stored.
+    temporary = path.with_suffix('.tmp')
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump(data, f, ensure_ascii=False, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+    except (OSError, ValueError):
+        log('Warning: persistent cache could not be saved.')
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def safe_error(error):
+    if isinstance(error, PortalError):
+        return str(error)
+    if isinstance(error, BrowserTimeout):
+        return 'Portal or browser timeout'
+    if isinstance(error, (ValueError, KeyError, IndexError, StopIteration, AttributeError, TypeError)):
+        return 'Unexpected portal data format'
+    return 'Portal or browser operation failed'
+
+
 def main():
-    o=json.loads(Path('/data/options.json').read_text())
-    if len(o['username'])!=8 or not o['username'].isdigit() or not o['password']:
-        print('Configure Premier Energy credentials.'); return
-    ident='premier_energy_'+hashlib.sha256(o['username'].encode()).hexdigest()[:12]
-    base=ident+'/state'; avail=ident+'/availability'; refresh=ident+'/refresh'
-    stop=threading.Event(); wake=threading.Event(); connected=threading.Event()
+    o = json.loads(Path('/data/options.json').read_text())
+    if len(o['username']) != 8 or not o['username'].isdigit() or not o['password']:
+        log('Configure Premier Energy credentials.')
+        return
+    interval = int(o['interval_hours']) * 3600
+    ident = 'premier_energy_' + hashlib.sha256(o['username'].encode()).hexdigest()[:12]
+    base = ident + '/state'
+    avail = ident + '/availability'
+    diag_topic = ident + '/diagnostics'
+    app_avail = ident + '/app_availability'
+    refresh = ident + '/refresh'
+    cache_path = Path('/data') / (ident + '_cache.json')
+    data = load_cache(cache_path)
+    diag = {
+        'connection_status': 'Starting',
+        'last_sync_duration': None,
+        'last_sync_attempt': None,
+        'last_error': 'None',
+        'successful_sync_count': 0,
+        'failed_sync_count': 0,
+        'next_scheduled_sync': utc_now(),
+        'application_version': VERSION,
+    }
+    stop = threading.Event()
+    wake = threading.Event()
+    connected = threading.Event()
+    refresh_requested = threading.Event()
+    setup_needed = threading.Event()
+
     def shutdown(*args):
-        stop.set(); wake.set()
-    signal.signal(signal.SIGTERM,shutdown); signal.signal(signal.SIGINT,shutdown)
-    c=mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=ident)
-    if o['mqtt_username']: c.username_pw_set(o['mqtt_username'],o['mqtt_password'])
-    c.will_set(avail,'offline',qos=1,retain=True)
-    c.reconnect_delay_set(5,120)
+        stop.set()
+        wake.set()
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=ident)
+    if o['mqtt_username']:
+        c.username_pw_set(o['mqtt_username'], o['mqtt_password'])
+    # A single MQTT will is shared by all entities. Data entities additionally
+    # require a valid snapshot; diagnostic entities do not.
+    c.will_set(app_avail, 'offline', qos=1, retain=True)
+    c.reconnect_delay_set(5, 120)
+
     def on_connect(client, userdata, flags, reason_code, properties):
-        if not reason_code.is_failure:
-            client.subscribe(refresh,qos=1); connected.set(); wake.set()
+        if reason_code.is_failure:
+            log('MQTT connection refused; check configuration.')
+            return
+        client.subscribe(refresh, qos=1)
+        setup_needed.set()
+        connected.set()
+        wake.set()
+        log('MQTT connected.')
+
     def on_disconnect(client, userdata, flags, reason_code, properties):
         connected.clear()
+        setup_needed.set()
+        wake.set()
+        if not stop.is_set():
+            log('MQTT disconnected; reconnect pending.')
+
     def on_message(client, userdata, msg):
-        if msg.topic==refresh and msg.payload==b'PRESS' and not msg.retain: wake.set()
-    c.on_connect=on_connect; c.on_disconnect=on_disconnect; c.on_message=on_message
-    c.connect_async(o['mqtt_host'],o['mqtt_port'],60); c.loop_start()
-    def pub(topic,value):
-        m=c.publish(topic,value,qos=1,retain=True); m.wait_for_publish(timeout=15)
-        if not m.is_published(): raise RuntimeError('MQTT publish failed')
-    device={'identifiers':[ident],'name':'Premier Energy Moldova','manufacturer':'Premier Energy Moldova'}
+        if msg.topic == refresh and msg.payload == b'PRESS' and not msg.retain:
+            refresh_requested.set()
+            wake.set()
+
+    c.on_connect = on_connect
+    c.on_disconnect = on_disconnect
+    c.on_message = on_message
+
+    def pub(topic, value):
+        if not connected.is_set():
+            raise RuntimeError('MQTT unavailable')
+        m = c.publish(topic, value, qos=1, retain=True)
+        if m.rc != mqtt.MQTT_ERR_SUCCESS:
+            raise RuntimeError('MQTT publish failed')
+        m.wait_for_publish(timeout=15)
+        if not m.is_published():
+            raise RuntimeError('MQTT publish failed')
+
+    def publish_json(topic, value):
+        pub(topic, json.dumps(value, ensure_ascii=False, allow_nan=False))
+
+    device = {'identifiers': [ident], 'name': 'Premier Energy Moldova',
+              'manufacturer': 'Premier Energy Moldova', 'sw_version': VERSION}
+    data_availability = [{'topic': app_avail}, {'topic': avail}]
+
     def discovery():
-        for key,(name,unit,klass) in SENSORS.items():
-            cfg={'name':name,'unique_id':ident+'_'+key,'device':device,'state_topic':base,'availability_topic':avail,'value_template':'{{ value_json.'+key+' | default(none) }}'}
-            if unit: cfg['unit_of_measurement']=unit
-            if klass: cfg['device_class']=klass
-            if key=='consumption': cfg.update(json_attributes_topic=base,json_attributes_template='{{ {"history": value_json.history} | tojson }}')
-            pub('homeassistant/sensor/'+ident+'/'+key+'/config',json.dumps(cfg))
-        pub('homeassistant/binary_sensor/'+ident+'/unpaid_bill/config',json.dumps({'name':'Unpaid bill','unique_id':ident+'_unpaid','device':device,'state_topic':base,'availability_topic':avail,'value_template':'{{ "ON" if value_json.unpaid_bill else "OFF" }}'}))
-        pub('homeassistant/button/'+ident+'/refresh/config',json.dumps({'name':'Refresh','unique_id':ident+'_refresh','device':device,'command_topic':refresh,'payload_press':'PRESS','entity_category':'config'}))
-    last_attempt=0.0
+        for key, (name, unit, klass) in SENSORS.items():
+            cfg = {'name': name, 'unique_id': ident + '_' + key, 'device': device,
+                   'state_topic': base, 'availability': data_availability,
+                   'availability_mode': 'all',
+                   'value_template': '{{ value_json.' + key + ' | default(none) }}'}
+            if unit:
+                cfg['unit_of_measurement'] = unit
+            if klass:
+                cfg['device_class'] = klass
+            if key == 'consumption':
+                cfg.update(json_attributes_topic=base,
+                           json_attributes_template='{{ {"history": value_json.history} | tojson }}')
+            publish_json('homeassistant/sensor/' + ident + '/' + key + '/config', cfg)
+        publish_json('homeassistant/binary_sensor/' + ident + '/unpaid_bill/config', {
+            'name': 'Unpaid bill', 'unique_id': ident + '_unpaid', 'device': device,
+            'state_topic': base, 'availability': data_availability,
+            'availability_mode': 'all',
+            'value_template': '{{ "ON" if value_json.unpaid_bill else "OFF" }}'})
+        publish_json('homeassistant/button/' + ident + '/refresh/config', {
+            'name': 'Refresh', 'unique_id': ident + '_refresh', 'device': device,
+            'command_topic': refresh, 'payload_press': 'PRESS',
+            'entity_category': 'config', 'availability_topic': app_avail})
+        for key, (name, unit, klass) in DIAGNOSTICS.items():
+            cfg = {'name': name, 'unique_id': ident + '_' + key, 'device': device,
+                   'state_topic': diag_topic, 'availability_topic': app_avail,
+                   'entity_category': 'diagnostic',
+                   'value_template': '{{ value_json.' + key + ' | default(none) }}'}
+            if unit:
+                cfg['unit_of_measurement'] = unit
+            if klass:
+                cfg['device_class'] = klass
+            publish_json('homeassistant/sensor/' + ident + '/' + key + '/config', cfg)
+
+    def publish_snapshot():
+        if data is not None:
+            publish_json(base, data)
+            pub(avail, 'online')
+        else:
+            pub(avail, 'offline')
+        publish_json(diag_topic, diag)
+
+    next_due = time.monotonic()
+    last_attempt = None
+    c.connect_async(o['mqtt_host'], o['mqtt_port'], 60)
+    c.loop_start()
+    log(f'Premier Energy Moldova {VERSION} started.')
     try:
         while not stop.is_set():
-            if not connected.wait(1): continue
             wake.clear()
-            delay=max(0,60-(time.monotonic()-last_attempt)) if last_attempt else 0
-            if stop.wait(delay): break
+            if not connected.is_set():
+                wake.wait(1)
+                continue
             try:
-                pub(avail,'offline'); discovery()
-                last_attempt=time.monotonic()
-                data=read_data(o)
-                if stop.is_set(): break
-                pub(base,json.dumps(data)); pub(avail,'online'); print('Synchronization successful.')
-            except Exception as e:
-                try: pub(avail,'offline')
-                except Exception: pass
-                print('Synchronization failed:',type(e).__name__)
-            wake.wait(o['interval_hours']*3600)
+                if setup_needed.is_set():
+                    setup_needed.clear()
+                    pub(app_avail, 'offline')
+                    discovery()
+                    publish_snapshot()
+                    pub(app_avail, 'online')
+                now = time.monotonic()
+                earliest = last_attempt + MIN_ATTEMPT_INTERVAL if last_attempt is not None else now
+                target = max(earliest, now if refresh_requested.is_set() else next_due)
+                if target > now:
+                    wake.wait(min(target - now, 60))
+                    continue
+                if stop.is_set():
+                    break
+                refresh_requested.clear()
+                diag['connection_status'] = 'Synchronizing'
+                diag['last_sync_attempt'] = utc_now()
+                diag['next_scheduled_sync'] = None
+                publish_json(diag_topic, diag)
+                last_attempt = time.monotonic()
+                log('Synchronization started.')
+                try:
+                    fresh = read_data(o)
+                    if not valid_data(fresh):
+                        raise PortalError('Incomplete or invalid portal data')
+                except Exception as error:
+                    diag['connection_status'] = 'Error'
+                    diag['last_error'] = safe_error(error)
+                    diag['failed_sync_count'] += 1
+                    log('Synchronization failed: ' + diag['last_error'])
+                else:
+                    data = fresh
+                    save_cache(cache_path, data)
+                    diag['connection_status'] = 'Connected'
+                    diag['last_error'] = 'None'
+                    diag['successful_sync_count'] += 1
+                    log('Synchronization successful.')
+                diag['last_sync_duration'] = round(time.monotonic() - last_attempt, 2)
+                next_due = time.monotonic() + interval
+                diag['next_scheduled_sync'] = (datetime.now(timezone.utc) + timedelta(seconds=interval)).isoformat()
+                log(f"Synchronization duration: {diag['last_sync_duration']} s.")
+                if not stop.is_set():
+                    publish_snapshot()
+            except Exception:
+                # Broker failures must not be counted as portal failures or
+                # trigger a new portal login before the scheduled attempt.
+                log('MQTT publishing or setup failed; retry pending.')
+                setup_needed.set()
+                stop.wait(5)
     finally:
         if connected.is_set():
-            try: pub(avail,'offline')
-            except Exception: pass
-        c.disconnect(); c.loop_stop()
+            try:
+                pub(app_avail, 'offline')
+                pub(avail, 'offline')
+            except Exception:
+                pass
+        c.disconnect()
+        c.loop_stop()
+        log('Application stopped.')
 
-if __name__=='__main__': main()
+
+if __name__ == '__main__':
+    main()
