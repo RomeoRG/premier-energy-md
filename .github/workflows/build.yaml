@@ -1,29 +1,116 @@
 name: Build and publish
 
 on:
+  push:
+    branches:
+      - dev
+    paths:
+      - 'premier_energy_md/**'
+      - '.github/workflows/build.yaml'
+
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: premier-energy-build
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/romeorg/premier-energy-md
+
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read version from config
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          config = Path("premier_energy_md/config.yaml").read_text()
+
+          match = re.search(
+              r"""^version:\s*['"]?(\d+\.\d+\.\d+)['"]?\s*$""",
+              config,
+              re.MULTILINE
+          )
+
+          if not match:
+              raise SystemExit("Invalid or missing version")
+
+          print(match.group(1))
+          PY
+          )
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building version: $VERSION"
 
       - name: Build image
-        run: docker build --platform linux/amd64 -t ghcr.io/romeorg/premier-energy-md:0.0.3 premier_energy_md
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            -t "$IMAGE_NAME:${{ steps.version.outputs.version }}" \
+            premier_energy_md
 
       - name: Browser smoke test
         run: |
-          docker run --rm --network none --memory=768m --cpus=1 --entrypoint python ghcr.io/romeorg/premier-energy-md:0.0.3 -c "from playwright.sync_api import sync_playwright; import main; p=sync_playwright().start(); b=p.chromium.launch(headless=True); print(b.version); b.close(); p.stop()"
+          docker run \
+            --rm \
+            --network none \
+            --memory=768m \
+            --cpus=1 \
+            --entrypoint python \
+            "$IMAGE_NAME:${{ steps.version.outputs.version }}" \
+            -c "from playwright.sync_api import sync_playwright; import main; p=sync_playwright().start(); b=p.chromium.launch(headless=True); print(b.version); b.close(); p.stop()"
 
-      - name: Publish image
+      - name: Login to GHCR
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push ghcr.io/romeorg/premier-energy-md:0.0.3
+          echo "$GH_TOKEN" | docker login ghcr.io \
+            -u "$GITHUB_ACTOR" \
+            --password-stdin
+
+      - name: Check existing version
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
+        id: registry
+        shell: bash
+        run: |
+          IMAGE="$IMAGE_NAME:${{ steps.version.outputs.version }}"
+
+          if RESULT=$(docker manifest inspect "$IMAGE" 2>&1); then
+            echo "Version already exists. Publishing skipped."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif echo "$RESULT" | grep -Eiq 'manifest unknown|no such manifest|not found'; then
+            echo "New version available for publishing."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$RESULT"
+            echo "Registry check failed."
+            exit 1
+          fi
+
+      - name: Publish image
+        if: steps.registry.outputs.publish == 'true'
+        run: |
+          docker push "$IMAGE_NAME:${{ steps.version.outputs.version }}"
+
+      - name: Build summary
+        run: |
+          echo "## Premier Energy Moldova" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: ${{ steps.version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Branch: $GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Architecture: amd64" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Browser smoke test: Passed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Publish requested and tag available: ${{ steps.registry.outputs.publish == 'true' }}" >> "$GITHUB_STEP_SUMMARY"
