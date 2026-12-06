@@ -1,0 +1,26 @@
+name: Premier Energy Moldova
+version: '0.0.3'
+image: ghcr.io/romeorg/premier-energy-md
+url: https://github.com/RomeoRG/premier-energy-md
+slug: premier_energy_md
+description: Read-only electricity billing and consumption via MQTT
+arch: [amd64]
+startup: application
+boot: manual
+init: false
+options:
+  username: ''
+  password: ''
+  mqtt_host: core-mosquitto
+  mqtt_port: 1883
+  mqtt_username: ''
+  mqtt_password: ''
+  interval_hours: 12
+schema:
+  username: str
+  password: password
+  mqtt_host: str
+  mqtt_port: port
+  mqtt_username: str
+  mqtt_password: password
+  interval_hours: int(6,168)

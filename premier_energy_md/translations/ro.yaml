@@ -1,0 +1,15 @@
+configuration:
+  username:
+    name: Utilizator portal
+  password:
+    name: Parolă portal
+  mqtt_host:
+    name: Server MQTT
+  mqtt_port:
+    name: Port MQTT
+  mqtt_username:
+    name: Utilizator MQTT
+  mqtt_password:
+    name: Parolă MQTT
+  interval_hours:
+    name: Interval actualizare (ore)

@@ -1,0 +1,15 @@
+configuration:
+  username:
+    name: Пользователь портала
+  password:
+    name: Пароль портала
+  mqtt_host:
+    name: Сервер MQTT
+  mqtt_port:
+    name: Порт MQTT
+  mqtt_username:
+    name: Пользователь MQTT
+  mqtt_password:
+    name: Пароль MQTT
+  interval_hours:
+    name: Интервал обновления (часы)
