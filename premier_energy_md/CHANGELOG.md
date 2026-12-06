@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.0
+- Refine responsive dashboard, vertical charts and theme selection.
+- Add responsive local billing dashboard with five tabs, charts, invoice table and live application diagnostics.
+- Preserve both CSV formats and avoid fixed six-decimal float formatting.
+- Add read-only Ingress Web UI and three CSV downloads from the latest valid snapshot.
+- Add European (default) and International CSV formats to avoid decimal/date misinterpretation in regional Excel settings.
+- Add eleven derived billing statistics while preserving all 24 existing MQTT identifiers.
+- Calculate changes against the previous available billed period, extrema over up to 12 periods, and latest billing-year totals with coverage count.
+- Calculate daily billed consumption using elapsed days between invoice readings only when invoice consumption and period match; otherwise unknown.
+- Recalculate statistics from existing cache; daily consumption needs a matching fresh invoice record.
+- Add twelve invoice statistics and structured invoice history, with configurable 12–60 month retention, bounded native pagination and cached fallback.
+- Exclude advance invoices from electricity cost statistics; no payment transaction history or historical Energy Dashboard import.
+- Runtime validation pending.
+
 ## 0.0.5
 - Display `No errors` instead of `None` for the Last error sensor.
 - Add dedicated icons to all eight diagnostic sensors.
