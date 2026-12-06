@@ -1,6 +1,7 @@
 import json
 import os
 import math
+import re
 import time
 import signal
 import threading
@@ -22,7 +23,135 @@ class PortalError(RuntimeError):
 def number(s):
     return float(s.replace('Lei', '').replace(' ', '').replace(',', '.'))
 
-def read_data(o):
+
+BILL_SENSORS = {
+    'available_invoices_count': ('Available invoices count', None, None),
+    'total_billed_amount': ('Total billed amount', 'MDL', 'monetary'),
+    'annual_billed_amount': ('Annual billed amount', 'MDL', 'monetary'),
+    'average_invoice_amount': ('Average invoice amount', 'MDL', 'monetary'),
+    'maximum_invoice_amount': ('Maximum invoice amount', 'MDL', 'monetary'),
+    'minimum_invoice_amount': ('Minimum invoice amount', 'MDL', 'monetary'),
+    'paid_invoices_count': ('Paid invoices count', None, None),
+    'unpaid_invoices_count': ('Unpaid invoices count', None, None),
+    'last_invoice_status': ('Last invoice status', None, None),
+    'weighted_average_energy_cost': ('Weighted average energy cost', 'MDL/kWh', None),
+    'last_invoice_amount_change': ('Last invoice amount change', 'MDL', 'monetary'),
+    'last_invoice_amount_change_percentage': ('Last invoice amount change percentage', '%', None),
+}
+
+
+def invoice_cutoff(months):
+    today = datetime.now(timezone.utc)
+    n = today.year * 12 + today.month - 1 - (months - 1)
+    return f'{n // 12:04d}-{n % 12 + 1:02d}-01'
+
+
+def parse_invoices(soup):
+    table = soup.select_one('.bills4last table')
+    if table is None:
+        raise PortalError('Invoice table missing')
+    result = []
+    for row in table.select('tbody tr'):
+        cells = [c.get_text(' ', strip=True) for c in row.find_all('td')]
+        if len(cells) != 6 or not cells[4]:
+            raise PortalError('Unexpected invoice row')
+        amount, kwh = number(cells[2]), number(cells[3])
+        if not math.isfinite(amount) or not math.isfinite(kwh):
+            raise PortalError('Invalid invoice amount')
+        result.append(dict(date=datetime.strptime(cells[0], '%d.%m.%Y').date().isoformat(),
+                           type=cells[1], amount=amount, kwh=kwh, reference=cells[4], status=cells[5]))
+    if not result:
+        raise PortalError('No invoice records returned')
+    return result
+
+
+def collect_invoices(page, soup, months, previous):
+    cutoff = invoice_cutoff(months)
+    old = previous or {}
+    last_full = old.get('bill_history_full_sync')
+    full = True
+    try:
+        full = (old.get('bill_history_months') != months or not old.get('bill_history_complete')
+                or old.get('bill_history_status') != 'Complete'
+                or datetime.now(timezone.utc) - datetime.fromisoformat(last_full) >= timedelta(days=7))
+    except (TypeError, ValueError):
+        pass
+    # Refresh at least two recent pages and continue through any older unpaid records.
+    pending = {r['reference'] for r in old.get('bill_history', [])
+               if r['date'] >= cutoff and r['status'].casefold() != 'achitata'}
+    rows = {} if full else {r['reference']: r for r in old.get('bill_history', []) if r['date'] >= cutoff}
+    seen = set()
+    complete = False
+    for index in range(1, 26):
+        batch = parse_invoices(soup)
+        signature = tuple(r['reference'] for r in batch)
+        if signature in seen:
+            raise PortalError('Invoice pagination repeated a page')
+        seen.add(signature)
+        pending.difference_update(signature)
+        for row in batch:
+            if row['date'] >= cutoff:
+                rows[row['reference']] = row
+        next_link = page.locator('.bills4last .paginador li[rel="next"] a')
+        # Do not assume strictly chronological ordering: stop on cutoff only after
+        # the entire page is older, and flag the coverage as bounded by portal order.
+        if not next_link.count() or all(r['date'] < cutoff for r in batch):
+            complete = True
+            break
+        if not full and index >= 2 and not pending:
+            complete = True  # previously complete cache + recent refresh
+            break
+        if index == 25:
+            break
+        time.sleep(1)
+        with page.expect_response(lambda r: r.url == BASE + '/office/billsajaxlast4' and r.request.method == 'POST', timeout=15000) as response:
+            next_link.click(timeout=10000)
+        if response.value.status != 200:
+            raise PortalError('Invoice pagination unavailable')
+        page.locator('.bills4last .paginador-pagina-seleccionada').filter(has_text=re.compile(r'^\s*' + str(index + 1) + r'\s*$')).wait_for(timeout=15000)
+        soup = BeautifulSoup(page.content(), 'html.parser')
+    return dict(bill_history=sorted(rows.values(), key=lambda r: r['date'], reverse=True),
+                bill_history_months=months, bill_history_complete=complete,
+                bill_history_status='Complete' if complete else 'Page limit reached',
+                bill_history_last_sync=utc_now(),
+                bill_history_full_sync=utc_now() if full and complete else last_full)
+
+
+def add_bill_statistics(data, months):
+    result = dict(data)
+    result.update(dict.fromkeys(BILL_SENSORS))
+    if 'bill_history' not in data:
+        return result
+    rows = [r for r in data['bill_history'] if r['date'] >= invoice_cutoff(months)]
+    result['bill_history'] = rows
+    if data.get('bill_history_months') != months:
+        result['bill_history_complete'] = False
+        result['bill_history_status'] = 'Configuration changed; refresh pending'
+    result['available_invoices_count'] = len(rows)
+    result['paid_invoices_count'] = sum(r['status'].casefold() == 'achitata' for r in rows)
+    # Counts only explicit debt status, not unknown status values.
+    result['unpaid_invoices_count'] = sum(r['status'].casefold() == 'datorie' for r in rows)
+    energy = sorted((r for r in rows if r['type'].casefold() == 'factura pt. energie el.'), key=lambda r: r['date'], reverse=True)
+    if not energy:
+        return result
+    amounts = [r['amount'] for r in energy]
+    year = energy[0]['date'][:4]
+    result.update(total_billed_amount=round(sum(amounts), 2),
+                  annual_billed_amount=round(sum(r['amount'] for r in energy if r['date'][:4] == year), 2),
+                  average_invoice_amount=round(sum(amounts)/len(amounts), 2),
+                  maximum_invoice_amount=max(amounts), minimum_invoice_amount=min(amounts),
+                  last_invoice_status=energy[0]['status'])
+    kwh = sum(r['kwh'] for r in energy)
+    if kwh > 0:
+        result['weighted_average_energy_cost'] = round(sum(amounts)/kwh, 2)
+    if len(energy) > 1:
+        result['last_invoice_amount_change'] = round(amounts[0]-amounts[1], 2)
+        if amounts[1] > 0:
+            result['last_invoice_amount_change_percentage'] = round((amounts[0]-amounts[1])/amounts[1]*100, 2)
+    return result
+
+
+def read_data(o, previous=None):
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
@@ -69,6 +198,15 @@ def read_data(o):
             details={dt.get_text(strip=True):dt.find_next_sibling('dd').get_text(strip=True) for dt in s.select('dl.datos-salida dt')}
             d['due_date']=datetime.strptime(details['Data scadenței'],'%d.%m.%Y').date().isoformat()
             d['billing_period']=details['Perioada de facturare']
+            months = int(o.get('invoice_history_months', 12))
+            try:
+                d.update(collect_invoices(page, get('/office/bills'), months, previous))
+            except Exception:
+                # Keep previous invoice history independently of the fresh core snapshot.
+                d.update({k:v for k,v in (previous or {}).items() if k.startswith('bill_history')})
+                d['bill_history_status'] = 'Refresh failed; cached data if available'
+                d['bill_history_complete'] = False
+                log('Warning: invoice history refresh failed; previous history retained.')
             d['last_sync']=datetime.now(timezone.utc).isoformat()
             if not valid_data(d):
                 raise PortalError('Incomplete or invalid portal data')
@@ -243,7 +381,13 @@ def main():
     app_avail = ident + '/app_availability'
     refresh = ident + '/refresh'
     cache_path = Path('/data') / (ident + '_cache.json')
+    months = int(o.get('invoice_history_months', 12))
+    if not 12 <= months <= 60:
+        log('Invoice history months must be between 12 and 60.')
+        return
     data = load_cache(cache_path)
+    if data is not None:
+        data = add_bill_statistics(data, months)
     diag = {
         'connection_status': 'Starting',
         'last_sync_duration': None,
@@ -318,7 +462,7 @@ def main():
     data_availability = [{'topic': app_avail}, {'topic': avail}]
 
     def discovery():
-        for key, (name, unit, klass) in {**SENSORS, **STATISTICS}.items():
+        for key, (name, unit, klass) in {**SENSORS, **STATISTICS, **BILL_SENSORS}.items():
             cfg = {'name': name, 'unique_id': ident + '_' + key, 'device': device,
                    'state_topic': base, 'availability': data_availability,
                    'availability_mode': 'all',
@@ -330,6 +474,8 @@ def main():
             if key == 'consumption':
                 cfg.update(json_attributes_topic=base,
                            json_attributes_template='{{ {"history": value_json.history} | tojson }}')
+            if key == 'available_invoices_count':
+                cfg.update(json_attributes_topic=base, json_attributes_template='{{ {"bill_history": value_json.bill_history | default([]), "complete": value_json.bill_history_complete | default(false), "status": value_json.bill_history_status | default("Not yet available"), "last_sync": value_json.bill_history_last_sync | default(none), "months": value_json.bill_history_months | default(none)} | tojson }}')
             publish_json('homeassistant/sensor/' + ident + '/' + key + '/config', cfg)
         publish_json('homeassistant/binary_sensor/' + ident + '/unpaid_bill/config', {
             'name': 'Unpaid bill', 'unique_id': ident + '_unpaid', 'device': device,
@@ -394,7 +540,7 @@ def main():
                 last_attempt = time.monotonic()
                 log('Synchronization started.')
                 try:
-                    fresh = read_data(o)
+                    fresh = read_data(o, data)
                     if not valid_data(fresh):
                         raise PortalError('Incomplete or invalid portal data')
                 except Exception as error:
@@ -403,7 +549,7 @@ def main():
                     diag['failed_sync_count'] += 1
                     log('Synchronization failed: ' + diag['last_error'])
                 else:
-                    data = add_statistics(fresh)
+                    data = add_bill_statistics(add_statistics(fresh), months)
                     save_cache(cache_path, data)
                     diag['connection_status'] = 'Connected'
                     diag['last_error'] = 'No errors'

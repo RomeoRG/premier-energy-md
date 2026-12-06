@@ -16,6 +16,7 @@ options:
   mqtt_username: ''
   mqtt_password: ''
   interval_hours: 12
+  invoice_history_months: 12
 schema:
   username: str
   password: password
@@ -24,3 +25,4 @@ schema:
   mqtt_username: str
   mqtt_password: password
   interval_hours: int(6,168)
+  invoice_history_months: int(12,60)
