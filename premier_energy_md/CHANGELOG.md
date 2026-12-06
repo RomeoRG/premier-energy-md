@@ -1,6 +1,7 @@
 # Changelog
 
 ## 0.1.0
+- Refine responsive dashboard, vertical charts and theme selection.
 - Add responsive local billing dashboard with five tabs, charts, invoice table and live application diagnostics.
 - Preserve both CSV formats and avoid fixed six-decimal float formatting.
 - Add read-only Ingress Web UI and three CSV downloads from the latest valid snapshot.
