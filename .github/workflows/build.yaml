@@ -7,6 +7,7 @@ on:
     paths:
       - 'premier_energy_md/**'
       - '.github/workflows/build.yaml'
+      - 'tests/**'
 
   workflow_dispatch:
 
@@ -73,6 +74,16 @@ jobs:
             "$IMAGE_NAME:${{ steps.version.outputs.version }}" \
             -c "from playwright.sync_api import sync_playwright; import main; p=sync_playwright().start(); b=p.chromium.launch(headless=True); print(b.version); b.close(); p.stop()"
 
+      - name: Offline regression tests
+        run: |
+          docker run \
+            --rm --network none \
+            -v "$PWD/tests:/tests:ro" \
+            -e PYTHONPATH=/app \
+            --entrypoint python \
+            "$IMAGE_NAME:${{ steps.version.outputs.version }}" \
+            -m unittest discover -s /tests -v
+
       - name: Login to GHCR
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
         env:
@@ -113,4 +124,5 @@ jobs:
           echo "- Branch: $GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
           echo "- Architecture: amd64" >> "$GITHUB_STEP_SUMMARY"
           echo "- Browser smoke test: Passed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Offline regression tests: Passed" >> "$GITHUB_STEP_SUMMARY"
           echo "- Publish requested and tag available: ${{ steps.registry.outputs.publish == 'true' }}" >> "$GITHUB_STEP_SUMMARY"
