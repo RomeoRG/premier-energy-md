@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+- Add timed stages and classified, privacy-safe errors for browser startup, login, navigation, parsing, invoice details and history.
+- Add optional debug logging for page numbers and consumption row count.
+- Retry temporary timeouts, network and server failures after 5 and 15 minutes, then return to the configured interval. No early retry for verification, access denial, rate limiting, or invalid data.
+- Keep the last valid snapshot and distinguish invoice-history warnings from core synchronization failures.
+- Extend Diagnostics and attributes of the existing Last error sensor without adding MQTT entities.
+- Add offline regression tests. Pending real portal and Home Assistant validation.
+
 ## 0.1.0
 - Refine responsive dashboard, vertical charts and theme selection.
 - Add responsive local billing dashboard with five tabs, charts, invoice table and live application diagnostics.

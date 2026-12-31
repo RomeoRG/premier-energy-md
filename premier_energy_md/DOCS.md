@@ -4,11 +4,11 @@ Enter portal user (8 digits) and password locally. Use your MQTT broker host, po
 # Data and diagnostics
 The app is read-only and experimental. No meter submission or payment. Consumption history is attached to the last billed consumption sensor; it is not live energy telemetry.
 
-The eight diagnostic entities report the last portal result, sync duration, last attempt, last error, success and failure counts since startup, next scheduled sync, and app version. Last successful sync indicates data freshness. After portal errors, valid cached data remains available while MQTT and the app are online. A cache is saved after each successful synchronization and restored after restart. If no valid cache exists, data is unavailable until a successful fetch. Cache write errors are logged. The next scheduled sync indicates the regular interval, not a queued manual refresh.
+The eight diagnostic entities report the last portal result, sync duration, last attempt, last error, success and failure counts since startup, next scheduled sync, and app version. Last successful sync indicates data freshness. After portal errors, valid cached data remains available while MQTT and the app are online. A cache is saved after each successful synchronization and restored after restart. If no valid cache exists, data is unavailable until a successful fetch. Cache write errors are logged. The next scheduled sync includes any scheduled automatic retry, not a queued manual refresh.
 
 Use a prebuilt public GHCR image only. Keep boot and watchdog off for initial testing. Monitor host RAM and disk. Stop the app if the host becomes unstable. Do not publish options.json, billing cache files, or logs containing personal information. Protect backups and MQTT access.
 
-Last error displays `No errors` before any failure and after a successful synchronization. Diagnostic counters reset when the application restarts.
+Last error displays `No errors` before any failure and after a complete successful synchronization; invoice-history warnings are shown separately. Diagnostic counters reset when the application restarts.
 
 ## Billing statistics (0.1.0)
 Eleven new entities supplement the existing 24. Change compares the previous available billed period (not necessarily the previous calendar month); percentage is unknown when the previous value is zero or missing. Min/max use up to 12 most recent periods; ties use the latest period. Latest billing year totals include only available periods in the year of the latest billed month, not necessarily a complete year. Daily average uses elapsed days between readings, not inclusive calendar dates, and requires matching invoice energy and billing month; otherwise unknown. Duplicate billing months suppress derived statistics rather than double-counting. All figures are billed consumption, not real-time usage. Invoice history is included; payment transaction history, graphs and Energy Dashboard import are not included in this candidate.
@@ -22,3 +22,13 @@ Open the app Web UI through Home Assistant Ingress (admin panel). No host port i
 ### Local billing dashboard
 
 Open Web UI provides Overview, Consumption, Billing, Export and Diagnostics tabs. Charts show billed data, not real-time readings. Reload view refreshes the displayed snapshot without contacting the provider. CSV downloads retain both regional formats. No external scripts or libraries are used. Runtime Ingress validation pending.
+
+## Troubleshooting (0.1.1)
+
+- Logs always identify the failing stage and a fixed diagnostic error code. Enable `debug: true` in app configuration for extra pagination timing, scan mode and consumption row count. Restart after saving the configuration.
+- Open Diagnostics in the Ingress dashboard or inspect the attributes of the existing Last error sensor. The current stage is visible in the dashboard on reload; the final error, stage and retry status are published through MQTT. The 47 existing identifiers are unchanged.
+- Temporary browser timeouts, recognized network failures and HTTP 5xx responses schedule at most two early attempts: after 5 minutes, then 15 minutes. Afterwards the regular interval resumes. A successful complete attempt resets the retry budget. Authentication, detected verification challenges, access denial, rate limits and data-format errors do not trigger early retries. Verification detection is best-effort; the app never attempts to solve or bypass challenges.
+- A failed optional invoice-history refresh retains the previous history and exposes a warning while fresh core data remains available. A temporary history failure uses the same bounded retry policy. A capped scan still indicates incomplete history.
+- No raw exception payloads, portal URLs with account parameters, passwords, HTML, or screenshots are recorded by the new diagnostic logging. Share only sanitized logs, not your options or cache.
+- Multi-supply-point accounts are not yet validated. Repeated consumption months generate a warning, but this version does not implement account selection or aggregate different supply points.
+- Development candidate: validate by building and testing in Windows Docker before publishing a prebuilt image. Do not update the production app or merge to main until tests pass.

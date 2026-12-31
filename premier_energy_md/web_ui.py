@@ -112,7 +112,7 @@ def page_html(data, version, fmt='eu', diagnostics=None, tab='overview', theme='
     icons = {'overview':'▦','consumption':'▥','billing':'▤','export':'↓','diagnostics':'⚙'}
     nav = ''.join(f'<a href="./?tab={key}&amp;format={fmt}&amp;theme={theme}" aria-current="{"page" if key==tab else "false"}">{icons[key]} {label}</a>' for key,label in tabs)
     if tab == 'diagnostics':
-        labels = [('connection_status','Connection status'),('last_error','Last error'),('last_sync_attempt','Last attempt (UTC)'),('last_sync_duration','Duration (s)'),('successful_sync_count','Successful syncs'),('failed_sync_count','Failed syncs'),('next_scheduled_sync','Next sync (UTC)'),('application_version','Version')]
+        labels = [('connection_status','Connection status'),('last_error','Last error / warning'),('current_stage','Current stage'),('failed_stage','Failed stage'),('error_code','Error code'),('invoice_history_error','Invoice history warning'),('sync_mode','Sync mode'),('retry_count','Automatic retry pending (0 = none)'),('debug_mode','Debug mode'),('last_sync_attempt','Last attempt (UTC)'),('last_sync_duration','Duration (s)'),('successful_sync_count','Successful syncs'),('failed_sync_count','Failed syncs'),('next_scheduled_sync','Next sync (UTC)'),('application_version','Version')]
         content = '<section><h2>Diagnostics</h2>'+table(['Parameter','Value'],[(label,diag.get(key)) for key,label in labels])+'</section>'
     elif not d:
         content = '<section><h2>No synchronized data yet</h2><p>Reload after the first successful synchronization.</p></section>'
