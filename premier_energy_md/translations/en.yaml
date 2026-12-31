@@ -13,3 +13,8 @@ configuration:
     name: MQTT password
   interval_hours:
     name: Update interval (hours)
+  invoice_history_months:
+    name: Invoice history (months)
+  debug:
+    name: Debug logging
+    description: Extra stage timing and pagination diagnostics. Never logs credentials or page content.

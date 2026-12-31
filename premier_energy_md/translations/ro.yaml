@@ -13,3 +13,8 @@ configuration:
     name: Parolă MQTT
   interval_hours:
     name: Interval actualizare (ore)
+  invoice_history_months:
+    name: Istoric facturi (luni)
+  debug:
+    name: Loguri de diagnosticare
+    description: Adaugă detalii despre etape și paginare. Nu scrie credențiale sau conținutul paginilor.

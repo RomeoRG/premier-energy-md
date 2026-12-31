@@ -13,3 +13,8 @@ configuration:
     name: Пароль MQTT
   interval_hours:
     name: Интервал обновления (часы)
+  invoice_history_months:
+    name: История счетов (месяцы)
+  debug:
+    name: Отладочные журналы
+    description: Дополнительные сведения об этапах и страницах. Данные входа и содержимое страниц не записываются.

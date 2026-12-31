@@ -6,20 +6,115 @@ import time
 import signal
 import threading
 import hashlib
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from bs4 import BeautifulSoup
-from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
+from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout, Error as BrowserError
 import paho.mqtt.client as mqtt
 from web_ui import start_web
 
 BASE = 'https://oficiulonline.premierenergy.md'
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 MIN_ATTEMPT_INTERVAL = 60
+RETRY_DELAYS = (300, 900)
 
 
 class PortalError(RuntimeError):
-    pass
+    def __init__(self, message, code='portal_data', retryable=False):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
+class StageError(PortalError):
+    def __init__(self, stage, message, code, retryable):
+        super().__init__(message, code, retryable)
+        self.stage = stage
+
+
+def classify_error(error):
+    # Never include raw exceptions, URLs, selectors containing personal data,
+    # network addresses, credentials, HTML, or page screenshots in diagnostics.
+    if isinstance(error, PortalError):
+        return error.code, str(error), error.retryable
+    if isinstance(error, BrowserTimeout):
+        return 'timeout', 'Portal or browser timeout', True
+    if isinstance(error, BrowserError):
+        if any(marker in str(error) for marker in (
+            'ERR_CONNECTION_TIMED_OUT', 'ERR_CONNECTION_RESET',
+            'ERR_CONNECTION_CLOSED', 'ERR_CONNECTION_REFUSED',
+            'ERR_NAME_NOT_RESOLVED', 'ERR_NETWORK_CHANGED',
+            'ERR_INTERNET_DISCONNECTED', 'ERR_TIMED_OUT',
+        )):
+            return 'network', 'Temporary portal network failure', True
+        return 'browser', 'Browser operation failed', False
+    if isinstance(error, (ValueError, KeyError, IndexError, StopIteration, AttributeError, TypeError)):
+        return 'data_format', 'Unexpected portal data format', False
+    return 'unexpected', 'Portal or browser operation failed', False
+
+
+class SyncTrace:
+    def __init__(self, diagnostics=None, debug=False):
+        self.diag = diagnostics if diagnostics is not None else {}
+        self.debug = debug
+        self.history_error = None
+
+    @contextmanager
+    def step(self, stage, verbose=False):
+        started = time.monotonic()
+        previous = self.diag.get('current_stage')
+        self.diag['current_stage'] = stage
+        if not verbose or self.debug:
+            log(f'Stage started: {stage}.')
+        try:
+            yield
+        except StageError:
+            raise
+        except Exception as error:
+            code, message, retryable = classify_error(error)
+            log(f'Stage failed: {stage}; {code}; {message}; {time.monotonic()-started:.2f} s.')
+            raise StageError(stage, message, code, retryable) from None
+        else:
+            if not verbose or self.debug:
+                log(f'Stage completed: {stage}; {time.monotonic()-started:.2f} s.')
+        finally:
+            self.diag['current_stage'] = previous
+
+    def detail(self, message):
+        if self.debug:
+            log('Debug: ' + message)
+
+
+def retry_schedule(interval, retries, error):
+    # Only bounded retries for transient failures; never retry access denial,
+    # verification challenges, authentication failures or invalid data early.
+    if error is not None and error.retryable and retries < len(RETRY_DELAYS):
+        return min(interval, RETRY_DELAYS[retries]), retries + 1
+    return interval, 0
+
+
+def check_portal_response(response):
+    if not response:
+        raise PortalError('Portal returned no response', 'network', True)
+    if response.headers.get('cf-mitigated', '').lower() == 'challenge':
+        raise PortalError('Portal verification required (Cloudflare)', 'verification')
+    if response.status == 429:
+        raise PortalError('Portal rate limit; waiting for regular interval', 'rate_limit')
+    if response.status in (401, 403):
+        raise PortalError(f'Portal access denied (HTTP {response.status})', 'access_denied')
+    if 500 <= response.status <= 599:
+        raise PortalError(f'Portal server error (HTTP {response.status})', 'server', True)
+    if response.status != 200:
+        raise PortalError(f'Unexpected portal HTTP status {response.status}', 'http')
+
+
+def check_verification(soup, login=False):
+    title = soup.title.get_text(strip=True).casefold() if soup.title else ''
+    if soup.select_one('#challenge-form, #challenge-spinner, #cf-challenge-running') or title in ('just a moment...', 'attention required! | cloudflare'):
+        raise PortalError('Portal verification required (Cloudflare)', 'verification')
+    if login and soup.select_one('.g-recaptcha, iframe[src*="recaptcha/api2/anchor"], .cf-turnstile, iframe[src*="challenges.cloudflare.com"]'):
+        raise PortalError('Manual verification required (CAPTCHA)', 'verification')
 
 def number(s):
     return float(s.replace('Lei', '').replace(' ', '').replace(',', '.'))
@@ -66,7 +161,8 @@ def parse_invoices(soup):
     return result
 
 
-def collect_invoices(page, soup, months, previous):
+def collect_invoices(page, soup, months, previous, trace=None):
+    trace = trace or SyncTrace()
     cutoff = invoice_cutoff(months)
     old = previous or {}
     last_full = old.get('bill_history_full_sync')
@@ -83,8 +179,11 @@ def collect_invoices(page, soup, months, previous):
     rows = {} if full else {r['reference']: r for r in old.get('bill_history', []) if r['date'] >= cutoff}
     seen = set()
     complete = False
+    trace.detail('Invoice scan: ' + ('full' if full else 'incremental'))
     for index in range(1, 26):
-        batch = parse_invoices(soup)
+        with trace.step(f'Invoice history: parse page {index}', verbose=True):
+            check_verification(soup)
+            batch = parse_invoices(soup)
         signature = tuple(r['reference'] for r in batch)
         if signature in seen:
             raise PortalError('Invoice pagination repeated a page')
@@ -105,12 +204,12 @@ def collect_invoices(page, soup, months, previous):
         if index == 25:
             break
         time.sleep(1)
-        with page.expect_response(lambda r: r.url == BASE + '/office/billsajaxlast4' and r.request.method == 'POST', timeout=15000) as response:
-            next_link.click(timeout=10000)
-        if response.value.status != 200:
-            raise PortalError('Invoice pagination unavailable')
-        page.locator('.bills4last .paginador-pagina-seleccionada').filter(has_text=re.compile(r'^\s*' + str(index + 1) + r'\s*$')).wait_for(timeout=15000)
-        soup = BeautifulSoup(page.content(), 'html.parser')
+        with trace.step(f'Invoice history: load page {index + 1}', verbose=True):
+            with page.expect_response(lambda r: r.url == BASE + '/office/billsajaxlast4' and r.request.method == 'POST', timeout=15000) as response:
+                next_link.click(timeout=10000)
+            check_portal_response(response.value)
+            page.locator('.bills4last .paginador-pagina-seleccionada').filter(has_text=re.compile(r'^\s*' + str(index + 1) + r'\s*$')).wait_for(timeout=15000)
+            soup = BeautifulSoup(page.content(), 'html.parser')
     return dict(bill_history=sorted(rows.values(), key=lambda r: r['date'], reverse=True),
                 bill_history_months=months, bill_history_complete=complete,
                 bill_history_status='Complete' if complete else 'Page limit reached',
@@ -152,68 +251,107 @@ def add_bill_statistics(data, months):
     return result
 
 
-def read_data(o, previous=None):
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
+def read_data(o, previous=None, trace=None):
+    trace = trace or SyncTrace(debug=o.get('debug', False))
+    p = browser = None
+    try:
+        with trace.step('Browser startup'):
+            p = sync_playwright().start()
+            browser = p.chromium.launch(headless=True)
             page = browser.new_page()
-            def get(path, authenticated=True):
-                r = page.goto(BASE + path, wait_until='domcontentloaded', timeout=30000)
-                if not r or r.status != 200:
-                    raise PortalError('Portal unavailable')
-                if authenticated and not page.locator('a[href="/account/logout"]').count():
-                    raise PortalError('Authentication required')
-                return BeautifulSoup(page.content(), 'html.parser')
+
+        def get(path, authenticated=True):
+            response = page.goto(BASE + path, wait_until='domcontentloaded', timeout=30000)
+            check_portal_response(response)
+            soup = BeautifulSoup(page.content(), 'html.parser')
+            check_verification(soup, login=not authenticated or soup.select_one('#User, #Password') is not None)
+            if authenticated and not page.locator('a[href="/account/logout"]').count():
+                raise PortalError('Authentication not confirmed; login or portal layout may differ', 'authentication')
+            return soup
+
+        with trace.step('Login page'):
             get('/account/login', False)
-            if not page.locator('#User').is_visible() or not page.locator('#Password').is_visible() or page.locator('.g-recaptcha, iframe[src*="recaptcha/api2/anchor"]').count():
-                raise PortalError('Manual verification required')
+            if not page.locator('#User').is_visible() or not page.locator('#Password').is_visible():
+                raise PortalError('Expected login form not found', 'login_form')
+            if page.locator('.g-recaptcha, iframe[src*="recaptcha/api2/anchor"]').count():
+                raise PortalError('Manual verification required (CAPTCHA)', 'verification')
+        with trace.step('Login submit'):
             page.locator('#User').fill(o['username'])
             page.locator('#Password').fill(o['password'])
             page.locator('button[name="b-entra"]').click(timeout=10000)
             page.wait_for_load_state('domcontentloaded')
-            s = get('/office/dashboard')
+            soup = BeautifulSoup(page.content(), 'html.parser')
+            check_verification(soup, login=soup.select_one('#User, #Password') is not None)
+        with trace.step('Dashboard navigation and authentication'):
+            soup = get('/office/dashboard')
+        with trace.step('Dashboard data'):
             d = {}
-            for h in s.find_all('h2'):
+            for h in soup.find_all('h2'):
                 key = {'Datoria totală pe NLC':'balance','Avans':'advance'}.get(h.get_text(strip=True))
-                if key: d[key] = number(h.find_next_sibling('ul').get_text(' ', strip=True))
-            s = get('/office/consumption')
-            t = next(t for t in s.find_all('table') if 'Consum (kWh)' in [h.get_text(strip=True) for h in t.select('thead th')])
+                if key:
+                    d[key] = number(h.find_next_sibling('ul').get_text(' ', strip=True))
+            if not {'balance', 'advance'} <= d.keys():
+                raise PortalError('Expected balance or advance fields missing', 'dashboard_layout')
+        with trace.step('Consumption navigation'):
+            soup = get('/office/consumption')
+        with trace.step('Consumption data'):
+            t = next(t for t in soup.find_all('table') if 'Consum (kWh)' in [h.get_text(strip=True) for h in t.select('thead th')])
             rows = [[c.get_text(' ',strip=True) for c in r.find_all('td')] for r in t.select('tbody tr')]
             rows = [r for r in rows if len(r)==6]
             history = [{'period':r[0],'previous_index':number(r[1]),'index':number(r[2]),'kwh':number(r[3]),'reading_type':r[5]} for r in rows]
             history.sort(key=lambda r: datetime.strptime(r['period'],'%m.%Y'), reverse=True)
             if not history:
                 raise PortalError('No consumption records returned')
+            trace.detail(f'Consumption rows: {len(history)}')
+            if len({r['period'] for r in history}) != len(history):
+                log('Warning: repeated consumption periods; account may have multiple readings or supply points.')
             d.update(consumption=history[0]['kwh'], meter_index=history[0]['index'], period=history[0]['period'], history=history, total_12_periods=sum(r['kwh'] for r in history[:12]), average_consumption=round(sum(r['kwh'] for r in history[:12])/len(history[:12]),2))
-            if len(history)>1: d['previous_consumption']=history[1]['kwh']
-            s = get('/office/bills')
-            row = s.select_one('.bills4last tbody tr')
+            if len(history)>1:
+                d['previous_consumption']=history[1]['kwh']
+        with trace.step('Invoices navigation'):
+            soup = get('/office/bills')
+        with trace.step('Latest invoice data'):
+            row = soup.select_one('.bills4last tbody tr')
             cells = [c.get_text(' ',strip=True) for c in row.find_all('td')]
             d.update(last_bill=number(cells[2]), bill_date=datetime.strptime(cells[0],'%d.%m.%Y').date().isoformat(), unpaid_bill=d['balance']>0)
             d['invoice_consumption'] = number(cells[3])
-            if d['invoice_consumption'] > 0: d['average_cost'] = round(d['last_bill']/d['invoice_consumption'], 2)
+            if d['invoice_consumption'] > 0:
+                d['average_cost'] = round(d['last_bill']/d['invoice_consumption'], 2)
+        with trace.step('Invoice details: open'):
             # Open the normal invoice link; no write operations.
             page.locator('.bills4last tbody tr a').first.click(timeout=10000)
+        with trace.step('Invoice details: wait for content'):
             page.locator('dl.datos-salida').wait_for(timeout=15000)
-            s=BeautifulSoup(page.content(),'html.parser')
-            details={dt.get_text(strip=True):dt.find_next_sibling('dd').get_text(strip=True) for dt in s.select('dl.datos-salida dt')}
+        with trace.step('Invoice details: read'):
+            soup=BeautifulSoup(page.content(),'html.parser')
+            check_verification(soup)
+            details={dt.get_text(strip=True):dt.find_next_sibling('dd').get_text(strip=True) for dt in soup.select('dl.datos-salida dt')}
             d['due_date']=datetime.strptime(details['Data scadenței'],'%d.%m.%Y').date().isoformat()
             d['billing_period']=details['Perioada de facturare']
-            months = int(o.get('invoice_history_months', 12))
-            try:
-                d.update(collect_invoices(page, get('/office/bills'), months, previous))
-            except Exception:
-                # Keep previous invoice history independently of the fresh core snapshot.
-                d.update({k:v for k,v in (previous or {}).items() if k.startswith('bill_history')})
-                d['bill_history_status'] = 'Refresh failed; cached data if available'
-                d['bill_history_complete'] = False
-                log('Warning: invoice history refresh failed; previous history retained.')
+        months = int(o.get('invoice_history_months', 12))
+        try:
+            with trace.step('Invoice history'):
+                d.update(collect_invoices(page, get('/office/bills'), months, previous, trace))
+        except StageError as error:
+            trace.history_error = error
+            d.update({k:v for k,v in (previous or {}).items() if k.startswith('bill_history')})
+            d['bill_history_status'] = 'Refresh failed; cached data if available'
+            d['bill_history_complete'] = False
+            log('Warning: invoice history refresh failed; previous history retained.')
+        with trace.step('Data validation'):
             d['last_sync']=datetime.now(timezone.utc).isoformat()
             if not valid_data(d):
                 raise PortalError('Incomplete or invalid portal data')
-            return d
-        finally:
-            browser.close()
+        return d
+    finally:
+        # Cleanup must not overwrite the useful original failure.
+        for resource, method in ((browser, 'close'), (p, 'stop')):
+            if resource is not None:
+                try:
+                    with trace.step('Browser cleanup', verbose=True):
+                        getattr(resource, method)()
+                except StageError:
+                    log('Warning: browser cleanup failed.')
 
 SENSORS={
  'balance':('Outstanding balance','MDL','monetary'), 'advance':('Advance','MDL','monetary'), 'last_bill':('Last bill','MDL','monetary'), 'consumption':('Last billed consumption','kWh','energy'), 'previous_consumption':('Previous billed consumption','kWh','energy'), 'meter_index':('Official meter index','kWh','energy'), 'total_12_periods':('Consumption available up to 12 periods','kWh','energy'), 'average_consumption':('Average billed consumption','kWh','energy'), 'average_cost':('Calculated average cost','MDL/kWh',None), 'bill_date':('Bill issue date',None,'date'), 'due_date':('Payment due date',None,'date'), 'period':('Billing month',None,None), 'billing_period':('Billing period',None,None), 'last_sync':('Last successful sync',None,'timestamp')}
@@ -360,13 +498,8 @@ def save_cache(path, data):
 
 
 def safe_error(error):
-    if isinstance(error, PortalError):
-        return str(error)
-    if isinstance(error, BrowserTimeout):
-        return 'Portal or browser timeout'
-    if isinstance(error, (ValueError, KeyError, IndexError, StopIteration, AttributeError, TypeError)):
-        return 'Unexpected portal data format'
-    return 'Portal or browser operation failed'
+    _, message, _ = classify_error(error)
+    return f'{error.stage}: {message}' if isinstance(error, StageError) else message
 
 
 def main():
@@ -398,6 +531,9 @@ def main():
         'failed_sync_count': 0,
         'next_scheduled_sync': utc_now(),
         'application_version': VERSION,
+        'current_stage': None, 'failed_stage': None, 'error_code': None,
+        'invoice_history_error': None, 'retry_count': 0,
+        'sync_mode': None, 'debug_mode': bool(o.get('debug', False)),
     }
     stop = threading.Event()
     wake = threading.Event()
@@ -497,6 +633,9 @@ def main():
                 cfg['unit_of_measurement'] = unit
             if klass:
                 cfg['device_class'] = klass
+            if key == 'last_error':
+                cfg.update(json_attributes_topic=diag_topic,
+                           json_attributes_template='{{ {"failed_stage": value_json.failed_stage, "error_code": value_json.error_code, "invoice_history_error": value_json.invoice_history_error, "retry_count": value_json.retry_count, "sync_mode": value_json.sync_mode, "debug_mode": value_json.debug_mode} | tojson }}')
             publish_json('homeassistant/sensor/' + ident + '/' + key + '/config', cfg)
 
     def publish_snapshot():
@@ -509,6 +648,7 @@ def main():
 
     next_due = time.monotonic()
     last_attempt = None
+    retries = 0
     c.connect_async(o['mqtt_host'], o['mqtt_port'], 60)
     c.loop_start()
     log(f'Premier Energy Moldova {VERSION} started.')
@@ -543,31 +683,50 @@ def main():
                 diag['connection_status'] = 'Synchronizing'
                 diag['last_sync_attempt'] = utc_now()
                 diag['next_scheduled_sync'] = None
+                diag['current_stage'] = 'Starting'
+                diag['sync_mode'] = 'Initial (no cache)' if data is None else 'Cached snapshot available'
                 publish_json(diag_topic, diag)
                 last_attempt = time.monotonic()
-                log('Synchronization started.')
+                trace = SyncTrace(diag, debug=diag['debug_mode'])
+                diag['current_stage'] = None
+                log(f"Synchronization started. Mode: {diag['sync_mode']}; retry {retries}/{len(RETRY_DELAYS)}.")
+                failure = None
                 try:
-                    fresh = read_data(o, data)
-                    if not valid_data(fresh):
-                        raise PortalError('Incomplete or invalid portal data')
+                    fresh = read_data(o, data, trace)
+                    with trace.step('Statistics and cache'):
+                        if not valid_data(fresh):
+                            raise PortalError('Incomplete or invalid portal data')
+                        candidate = add_bill_statistics(add_statistics(fresh), months)
+                        save_cache(cache_path, candidate)
                 except Exception as error:
+                    code, message, retryable = classify_error(error)
+                    failure = error if isinstance(error, StageError) else StageError('Synchronization', message, code, retryable)
                     diag['connection_status'] = 'Error'
-                    diag['last_error'] = safe_error(error)
                     diag['failed_sync_count'] += 1
-                    log('Synchronization failed: ' + diag['last_error'])
+                    log('Synchronization failed: ' + safe_error(failure))
                 else:
-                    data = add_bill_statistics(add_statistics(fresh), months)
-                    save_cache(cache_path, data)
+                    data = candidate
                     diag['connection_status'] = 'Connected'
-                    diag['last_error'] = 'No errors'
                     diag['successful_sync_count'] += 1
-                    log('Synchronization successful.')
+                    failure = trace.history_error
+                    log('Synchronization successful.' if failure is None else 'Synchronization successful; invoice history refresh incomplete.')
+                diag['last_error'] = safe_error(failure) if failure is not None else 'No errors'
+                diag['failed_stage'] = failure.stage if failure is not None else None
+                diag['error_code'] = failure.code if failure is not None else None
+                diag['invoice_history_error'] = safe_error(trace.history_error) if trace.history_error is not None else None
+                diag['current_stage'] = None
                 diag['last_sync_duration'] = round(time.monotonic() - last_attempt, 2)
-                next_due = time.monotonic() + interval
-                diag['next_scheduled_sync'] = (datetime.now(timezone.utc) + timedelta(seconds=interval)).isoformat()
+                delay, retries = retry_schedule(interval, retries, failure)
+                next_due = time.monotonic() + delay
+                diag['retry_count'] = retries
+                diag['next_scheduled_sync'] = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
                 log(f"Synchronization duration: {diag['last_sync_duration']} s.")
+                if retries:
+                    log(f'Automatic retry {retries}/{len(RETRY_DELAYS)} scheduled in {delay // 60} minutes.')
                 if not stop.is_set():
+                    log('MQTT snapshot publishing.')
                     publish_snapshot()
+                    log('MQTT snapshot published.')
             except Exception:
                 # Broker failures must not be counted as portal failures or
                 # trigger a new portal login before the scheduled attempt.
