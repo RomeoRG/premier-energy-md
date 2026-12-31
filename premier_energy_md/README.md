@@ -1,3 +1,15 @@
-# Premier Energy Moldova v0.1.0
+# Premier Energy Moldova
 
-Experimental unofficial read-only app for amd64. MQTT discovery, persistent billing cache, 47 entities, consumption and invoice statistics, and local CSV downloads via authenticated Home Assistant Ingress. Ingress runtime validation pending.
+Unofficial, experimental read-only Home Assistant app for amd64.
+
+Features:
+- MQTT discovery with 47 entities.
+- Persistent billing data cache.
+- Consumption and invoice statistics.
+- Web dashboard via Home Assistant Ingress.
+- CSV data export.
+- Detailed synchronization diagnostics.
+- Optional debug mode.
+- Automatic retries for temporary connection failures.
+
+Tested in Docker and Home Assistant.
